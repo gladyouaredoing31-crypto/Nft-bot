@@ -1,27 +1,33 @@
-# by glad — VK AutoPiar PRO (invite-логика)
+# by timmu — VK AutoPiar PRO (Global Chat Control)
 import os
 import json
 import asyncio
+import sys
 
-from vkbottle.bot import Bot, Message
-from vkbottle import Keyboard, KeyboardButtonColor, Text
+from vkbottle.bot import Bot, Message, MessageEvent
+from vkbottle import Keyboard, KeyboardButtonColor, Text, GroupEventType
 from loguru import logger
 
+# ---------- НАСТРОЙКА ЛОГОВ ----------
+logger.remove()
+logger.add(sys.stdout, level="INFO", format="<green>{time:HH:mm:ss}</green> | <level>{level: <8}</level> | {message}")
+logger.add("bot.log", rotation="10 MB", retention="7 days", level="INFO")
+
+# ---------- КОНФИГ ----------
 TOKEN = os.getenv("VK_TOKEN", "ТОКЕН_ГРУППЫ")
 GROUP_ID = int(os.getenv("VK_GROUP_ID", "0"))
 OWNER_ID = int(os.getenv("VK_OWNER_ID", "0"))
 DATA_FILE = "vk_data.json"
-DEFAULT_INTERVAL = 50
+DEFAULT_INTERVAL = 180
 
-logger.add("bot.log", rotation="10 MB", retention="7 days", level="INFO")
 bot = Bot(token=TOKEN)
 
-# ---------- Хранилище ----------
+# ---------- ХРАНИЛИЩЕ ----------
 def default_data():
     return {
-        "allowed": [],
-        "posts": {},      # user_id(str) -> текст
-        "chats": {},      # peer_id(str) -> {owner, text, interval, running, sent}
+        "allowed": [],      # кто имеет доступ к управлению
+        "posts": {},        # тексты постов
+        "chats": {},        # ВСЕ беседы, куда добавлен бот: peer_id -> {text, interval, running, sent}
         "stats": {"total_sent": 0}
     }
 
@@ -46,32 +52,38 @@ def save_data():
 
 DATA = load_data()
 
+# ---------- ХЕЛПЕРЫ ----------
 def is_owner(uid): return uid == OWNER_ID
 def has_access(uid): return is_owner(uid) or str(uid) in [str(x) for x in DATA["allowed"]]
 def is_chat(pid): return pid >= 2_000_000_000
 
-# ---------- Клавиатура (только ЛС) ----------
+async def check_access(message: Message) -> bool:
+    if not has_access(message.from_id):
+        await message.answer("⛔ У тебя нет доступа.")
+        return False
+    return True
+
+# ---------- КЛАВИАТУРА (ТОЛЬКО ЛС) ----------
 def main_kb(uid: int) -> str:
     kb = Keyboard(one_time=False, inline=False)
     kb.add(Text("📝 Мой пост"), color=KeyboardButtonColor.PRIMARY)
-    kb.add(Text("ℹ️ Помощь"), color=KeyboardButtonColor.SECONDARY)
+    kb.add(Text("📋 Все чаты"), color=KeyboardButtonColor.POSITIVE)
     kb.row()
-    kb.add(Text("📋 Мои чаты"), color=KeyboardButtonColor.POSITIVE)
+    kb.add(Text("ℹ️ Помощь"), color=KeyboardButtonColor.SECONDARY)
     if is_owner(uid):
-        kb.row()
         kb.add(Text("👥 Пользователи"), color=KeyboardButtonColor.POSITIVE)
     return kb.get_json()
 
-# ---------- Отправка ----------
-async def send(peer_id: int, text: str, kb: str = None):
+# ---------- ОТПРАВКА ----------
+async def send(peer_id: int, text: str):
     try:
-        await bot.api.messages.send(peer_id=peer_id, message=text, random_id=0, keyboard=kb)
+        await bot.api.messages.send(peer_id=peer_id, message=text, random_id=0)
         return True
     except Exception as e:
         logger.error(f"Ошибка отправки в {peer_id}: {e}")
         return False
 
-# ---------- Рассылка ----------
+# ---------- РАССЫЛКА ----------
 stop_flags: dict[int, asyncio.Event] = {}
 
 async def sender_loop(peer_id: int):
@@ -79,17 +91,21 @@ async def sender_loop(peer_id: int):
     ev = stop_flags.get(peer_id)
     if not ev:
         return
+
     while not ev.is_set():
         info = DATA["chats"].get(pid)
         if not info or not info.get("running"):
             return
+
         text = info["text"]
         interval = info["interval"]
+
         if await send(peer_id, text):
             DATA["chats"][pid]["sent"] = DATA["chats"][pid].get("sent", 0) + 1
             DATA["stats"]["total_sent"] = DATA["stats"].get("total_sent", 0) + 1
             save_data()
-            logger.info(f"[{peer_id}] отправлено")
+            logger.info(f"[{peer_id}] Отправлено.")
+
         try:
             await asyncio.wait_for(ev.wait(), timeout=interval)
             return
@@ -100,15 +116,15 @@ async def start_broadcast(peer_id: int, text: str, interval: int):
     pid = str(peer_id)
     if peer_id in stop_flags:
         stop_flags[peer_id].set()
+    
     ev = asyncio.Event()
     stop_flags[peer_id] = ev
-    old = DATA["chats"].get(pid, {})
+    
     DATA["chats"][pid] = {
         "text": text,
         "interval": interval,
         "running": True,
-        "owner": old.get("owner"),
-        "sent": old.get("sent", 0)
+        "sent": DATA["chats"].get(pid, {}).get("sent", 0)
     }
     save_data()
     asyncio.create_task(sender_loop(peer_id))
@@ -121,57 +137,67 @@ async def stop_broadcast(peer_id: int):
         stop_flags[peer_id].set()
     save_data()
 
-async def check_access(message: Message) -> bool:
-    if not has_access(message.from_id):
-        await message.answer("⛔ У тебя нет доступа.")
-        return False
-    return True
+# ---------- АВТОСОХРАНЕНИЕ БЕСЕД ----------
+@bot.on.raw_event(GroupEventType.CHAT_INVITE_USER, dataclass=MessageEvent)
+async def on_bot_added(event: MessageEvent):
+    try:
+        obj = event.object
+        added_uid = obj.message.action.member_id
+        me = await bot.api.groups.get_by_id()
+        my_id = -me[0].id
+        
+        if added_uid == my_id:
+            pid = obj.message.peer_id
+            if str(pid) not in DATA["chats"]:
+                DATA["chats"][str(pid)] = {
+                    "text": "",
+                    "interval": DEFAULT_INTERVAL,
+                    "running": False,
+                    "sent": 0
+                }
+                save_data()
+                logger.info(f"Бот добавлен в беседу {pid}. Доступна для запуска.")
+    except Exception as e:
+        logger.error(f"Ошибка добавления: {e}")
 
-# ---------- /invite (в беседе) ----------
-@bot.on.message(text="/invite")
-async def cmd_invite(message: Message):
+# Ловим любое сообщение в беседе, чтобы сохранить её
+@bot.on.message()
+async def catch_all(message: Message):
     pid = message.peer_id
-    uid = message.from_id
-    if not is_chat(pid):
-        await message.answer("Эта команда работает только в беседах.")
+    
+    # Если это беседа и её нет в базе — сохраняем
+    if is_chat(pid):
+        if str(pid) not in DATA["chats"]:
+            DATA["chats"][str(pid)] = {
+                "text": "",
+                "interval": DEFAULT_INTERVAL,
+                "running": False,
+                "sent": 0
+            }
+            save_data()
+            logger.info(f"Беседа {pid} сохранена через сообщение.")
         return
+
+    # ЛС (сохранение поста)
     if not await check_access(message):
         return
-
-    existing = DATA["chats"].get(str(pid))
-    if existing:
-        if str(existing.get("owner")) == str(uid):
-            await message.answer("✅ Эта беседа уже сохранена у тебя.")
-        else:
-            await message.answer("⚠️ Эта беседа уже привязана к другому пользователю.")
+    text = message.text.strip() if message.text else ""
+    if not text or text.startswith("/"):
         return
-
-    DATA["chats"][str(pid)] = {
-        "owner": uid,
-        "text": "",
-        "interval": DEFAULT_INTERVAL,
-        "running": False,
-        "sent": 0
-    }
+    DATA["posts"][str(message.from_id)] = text
     save_data()
     await message.answer(
-        "✅ Беседа сохранена!\n\n"
-        "Теперь напиши мне в ЛС `/start` — запущу рассылку.\n"
-        "Текст поста тоже отправь в ЛС."
+        "📝 **Текст сохранён!**\n\n"
+        "Теперь напиши:\n"
+        "`/start all` — запуск во все беседы\n"
+        "`/start <ID>` — запуск в конкретную беседу\n"
+        "`/chats` — список бесед",
+        keyboard=main_kb(message.from_id)
     )
-    # уведомим владельца в ЛС
-    try:
-        await bot.api.messages.send(
-            peer_id=uid,
-            message=f"📥 Беседа `{pid}` сохранена.\nНапиши `/start` для запуска.",
-            random_id=0
-        )
-    except Exception as e:
-        logger.error(f"Не смог уведомить в ЛС: {e}")
 
-# ---------- /start (в ЛС) ----------
-@bot.on.message(text="/start")
-async def cmd_start(message: Message):
+# ---------- КОМАНДЫ УПРАВЛЕНИЯ ----------
+@bot.on.message(text="/start all")
+async def cmd_start_all(message: Message):
     if is_chat(message.peer_id):
         return
     if not await check_access(message):
@@ -180,92 +206,88 @@ async def cmd_start(message: Message):
     uid = message.from_id
     post = DATA["posts"].get(str(uid))
     if not post:
-        await message.answer(
-            "Сначала отправь мне текст поста в ЛС.",
-            keyboard=main_kb(uid)
-        )
+        await message.answer("Сначала отправь мне текст поста.")
         return
 
-    my_chats = [pid for pid, info in DATA["chats"].items() if str(info.get("owner")) == str(uid)]
-    if not my_chats:
-        await message.answer(
-            "У тебя нет сохранённых бесед.\n"
-            "Добавь меня в беседу и напиши там `/invite`.",
-            keyboard=main_kb(uid)
-        )
+    if not DATA["chats"]:
+        await message.answer("Нет доступных бесед. Добавь бота в чат.")
         return
 
     started = 0
-    already = 0
-    for pid_str in my_chats:
+    for pid_str in DATA["chats"].keys():
         pid = int(pid_str)
-        if DATA["chats"][pid_str].get("running"):
-            already += 1
-            continue
         await start_broadcast(pid, post, DEFAULT_INTERVAL)
         started += 1
 
-    await message.answer(
-        f"🚀 **Запущено!**\n"
-        f"Новых: {started}\n"
-        f"Уже работали: {already}\n"
-        f"Интервал: {DEFAULT_INTERVAL} сек.\n\n"
-        f"Остановить: /stop",
-        keyboard=main_kb(uid)
-    )
+    await message.answer(f"🚀 Запущено во **{started}** беседах!\nИнтервал: {DEFAULT_INTERVAL} сек.")
 
-# ---------- /stop (в ЛС и в беседе) ----------
-@bot.on.message(text="/stop")
-async def cmd_stop(message: Message):
-    uid = message.from_id
-    pid = message.peer_id
-
-    if is_chat(pid):
-        if not await check_access(message):
-            return
-        info = DATA["chats"].get(str(pid))
-        if not info:
-            return
-        if str(info.get("owner")) != str(uid):
-            await message.answer("⚠️ Эта беседа не твоя.")
-            return
-        if not info.get("running"):
-            await message.answer("Тут ничего не запущено.")
-            return
-        await stop_broadcast(pid)
-        await message.answer("⏹ Остановлено в этой беседе.")
+@bot.on.message(text="/start <pid:int>")
+async def cmd_start_one(message: Message, pid: int):
+    if is_chat(message.peer_id):
         return
-
-    # ЛС — стоп во всех своих беседах
     if not await check_access(message):
         return
-    my_chats = [p for p, info in DATA["chats"].items() if str(info.get("owner")) == str(uid) and info.get("running")]
-    if not my_chats:
-        await message.answer("У тебя нет активных рассылок.", keyboard=main_kb(uid))
-        return
-    for pid_str in my_chats:
-        await stop_broadcast(int(pid_str))
-    await message.answer(f"⏹ Остановлено в {len(my_chats)} беседах.", keyboard=main_kb(uid))
 
-# ---------- /chats ----------
+    uid = message.from_id
+    post = DATA["posts"].get(str(uid))
+    if not post:
+        await message.answer("Сначала отправь мне текст поста.")
+        return
+
+    if str(pid) not in DATA["chats"]:
+        await message.answer(f"Беседы `{pid}` нет в базе. Добавь бота туда.")
+        return
+
+    await start_broadcast(pid, post, DEFAULT_INTERVAL)
+    await message.answer(f"🚀 Запущено в беседе `{pid}`!")
+
+@bot.on.message(text="/stop all")
+async def cmd_stop_all(message: Message):
+    if is_chat(message.peer_id):
+        return
+    if not await check_access(message):
+        return
+
+    stopped = 0
+    for pid_str, info in DATA["chats"].items():
+        if info.get("running"):
+            await stop_broadcast(int(pid_str))
+            stopped += 1
+    await message.answer(f"⏹ Остановлено в {stopped} беседах.")
+
+@bot.on.message(text="/stop <pid:int>")
+async def cmd_stop_one(message: Message, pid: int):
+    if is_chat(message.peer_id):
+        return
+    if not await check_access(message):
+        return
+
+    if str(pid) not in DATA["chats"]:
+        await message.answer(f"Беседы `{pid}` нет в базе.")
+        return
+    await stop_broadcast(pid)
+    await message.answer(f"⏹ Остановлено в беседе `{pid}`.")
+
 @bot.on.message(text="/chats")
 async def cmd_chats(message: Message):
     if is_chat(message.peer_id):
         return
     if not await check_access(message):
         return
-    uid = message.from_id
-    my = {p: i for p, i in DATA["chats"].items() if str(i.get("owner")) == str(uid)}
-    if not my:
-        await message.answer("У тебя нет сохранённых бесед.\nНапиши `/invite` в беседе.", keyboard=main_kb(uid))
+
+    if not DATA["chats"]:
+        await message.answer("Нет доступных бесед. Добавь бота в чат.", keyboard=main_kb(message.from_id))
         return
-    out = "📋 **Твои беседы:**\n\n"
-    for pid, info in my.items():
+
+    out = "📋 **Все беседы:**\n\n"
+    for pid, info in DATA["chats"].items():
         st = "🟢" if info.get("running") else "🔴"
         out += f"{st} `{pid}` — {info.get('interval')} сек, отправлено {info.get('sent', 0)}\n"
-    await message.answer(out, keyboard=main_kb(uid))
+    
+    out += "\n**Управление:**\n`/start all` — запустить везде\n`/start <ID>` — в одну\n`/stop all` — стоп везде\n`/interval <ID> <сек>` — интервал"
+    
+    await message.answer(out, keyboard=main_kb(message.from_id))
 
-# ---------- /interval <pid> <sec> ----------
 @bot.on.message(text="/interval <pid:int> <sec:int>")
 async def cmd_interval(message: Message, pid: int, sec: int):
     if is_chat(message.peer_id):
@@ -273,8 +295,8 @@ async def cmd_interval(message: Message, pid: int, sec: int):
     if not await check_access(message):
         return
     info = DATA["chats"].get(str(pid))
-    if not info or str(info.get("owner")) != str(message.from_id):
-        await message.answer("Это не твоя беседа.")
+    if not info:
+        await message.answer("Такой беседы нет.")
         return
     if sec < 30:
         await message.answer("Минимум 30 сек.")
@@ -283,7 +305,6 @@ async def cmd_interval(message: Message, pid: int, sec: int):
     save_data()
     await message.answer(f"⏱ Интервал в `{pid}`: **{sec} сек.**")
 
-# ---------- /mypost ----------
 @bot.on.message(text="/mypost")
 async def cmd_mypost(message: Message):
     if is_chat(message.peer_id):
@@ -296,7 +317,7 @@ async def cmd_mypost(message: Message):
     else:
         await message.answer("Ты ещё не задал пост.", keyboard=main_kb(message.from_id))
 
-# ---------- Владелец ----------
+# ---------- ВЛАДЕЛЕЦ ----------
 @bot.on.message(text="/adduser <uid:int>")
 async def cmd_adduser(message: Message, uid: int):
     if message.from_id != OWNER_ID or is_chat(message.peer_id):
@@ -330,11 +351,11 @@ async def cmd_users(message: Message):
     out = f"👑 Владелец: {OWNER_ID}\n\n👥 Доступ:\n" + "\n".join(f"• {u}" for u in DATA["allowed"])
     await message.answer(out)
 
-# ---------- Кнопки ЛС ----------
+# ---------- КНОПКИ ЛС ----------
 @bot.on.message(text="📝 Мой пост")
 async def btn_mypost(m: Message): await cmd_mypost(m)
 
-@bot.on.message(text="📋 Мои чаты")
+@bot.on.message(text="📋 Все чаты")
 async def btn_chats(m: Message): await cmd_chats(m)
 
 @bot.on.message(text="👥 Пользователи")
@@ -348,39 +369,21 @@ async def btn_help(message: Message):
         return
     await message.answer(
         "📖 **Помощь**\n\n"
-        "**В беседе:**\n"
-        "• `/invite` — сохранить беседу\n"
-        "• `/stop` — остановить в этой беседе\n\n"
-        "**В ЛС:**\n"
-        "• Отправь текст — сохраню как пост\n"
-        "• `/start` — запуск во всех твоих беседах\n"
-        "• `/stop` — стоп во всех твоих беседах\n"
-        "• `/chats` — список бесед\n"
-        "• `/interval <pid> <сек>` — интервал\n"
-        "• `/mypost` — показать пост\n\n"
+        "**Как запустить:**\n"
+        "1. Добавь бота в беседу.\n"
+        "2. Отправь текст поста в ЛС.\n"
+        "3. Напиши `/chats` — увидишь список бесед и их ID.\n"
+        "4. `/start all` — запуск везде, или `/start <ID>` — в конкретную.\n\n"
+        "**Команды:**\n"
+        "`/chats` — список бесед\n"
+        "`/start all` — запустить везде\n"
+        "`/stop all` — остановить везде\n"
+        "`/interval <ID> <сек>` — сменить интервал\n\n"
         "**Владелец:** `/adduser`, `/deluser`, `/users`",
         keyboard=main_kb(message.from_id)
     )
 
-# ---------- Сохранение поста из ЛС ----------
-@bot.on.message()
-async def save_post(message: Message):
-    if is_chat(message.peer_id):
-        return
-    if not await check_access(message):
-        return
-    text = message.text.strip()
-    if not text or text.startswith("/"):
-        return
-    DATA["posts"][str(message.from_id)] = text
-    save_data()
-    await message.answer(
-        "📝 **Текст сохранён!**\n\n"
-        "Теперь напиши `/start` — запущу во всех твоих беседах.",
-        keyboard=main_kb(message.from_id)
-    )
-
-# ---------- Восстановление ----------
+# ---------- ВОССТАНОВЛЕНИЕ ----------
 async def restore():
     logger.info("Восстановление рассылок...")
     for pid_str, info in DATA["chats"].items():
