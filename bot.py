@@ -11,7 +11,7 @@ TOKEN = os.getenv("VK_TOKEN", "ТОКЕН_ГРУППЫ")
 GROUP_ID = int(os.getenv("VK_GROUP_ID", "0"))
 OWNER_ID = int(os.getenv("VK_OWNER_ID", "0"))
 DATA_FILE = "vk_data.json"
-DEFAULT_INTERVAL = 180
+DEFAULT_INTERVAL = 50
 
 logger.add("bot.log", rotation="10 MB", retention="7 days", level="INFO")
 bot = Bot(token=TOKEN)
