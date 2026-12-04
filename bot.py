@@ -18,7 +18,19 @@ logger.add("bot.log", rotation="10 MB", retention="7 days", level="INFO")
 TOKEN = os.getenv("VK_TOKEN", "ТОКЕН_ГРУППЫ")
 GROUP_ID = int(os.getenv("VK_GROUP_ID", "0"))
 OWNER_ID = int(os.getenv("VK_OWNER_ID", "0"))
-DATA_FILE = "vk_data.json"          # тот же файл — все старые чаты сохранятся
+def _pick_data_file() -> str:
+    env = os.getenv("VK_DATA_FILE")
+    if env:
+        return env
+    here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vk_data.json")
+    cwd = os.path.join(os.getcwd(), "vk_data.json")
+    # если старый файл лежит в папке запуска, а рядом со скриптом его нет — берём старый
+    if not os.path.exists(here) and os.path.exists(cwd):
+        return cwd
+    return here
+
+
+DATA_FILE = _pick_data_file()
 DEFAULT_INTERVAL = 180
 MIN_INTERVAL = 30
 
@@ -323,6 +335,93 @@ async def register_chat(peer_id: int, announce: bool = True) -> bool:
     return True
 
 
+# ---------- АВТО-СИНХРОНИЗАЦИЯ БЕСЕД С VK ----------
+_sync_lock = asyncio.Lock()
+
+
+def _val(x):
+    return str(getattr(x, "value", x)).lower()
+
+
+async def fetch_vk_chats() -> dict:
+    """Все беседы, где сейчас состоит бот: {peer_id: (title, state)}."""
+    found, offset = {}, 0
+    while True:
+        res = await bot.api.messages.get_conversations(offset=offset, count=200)
+        items = res.items or []
+        for it in items:
+            conv = it.conversation
+            if _val(conv.peer.type) != "chat":
+                continue
+            cs = getattr(conv, "chat_settings", None)
+            title = (getattr(cs, "title", "") or "") if cs else ""
+            state = _val(getattr(cs, "state", "in")) if cs else "in"
+            found[conv.peer.id] = (title, state)
+        offset += len(items)
+        if not items or offset >= res.count:
+            break
+        await asyncio.sleep(0.3)
+    return found
+
+
+async def sync_chats(announce: bool = True) -> tuple:
+    """Подтягивает все беседы из VK. Возвращает (добавлено, удалено)."""
+    async with _sync_lock:
+        try:
+            found = await fetch_vk_chats()
+        except Exception as e:
+            logger.error(f"Синхронизация бесед не удалась: {e}")
+            return [], []
+
+        new, removed = [], []
+        for peer_id, (title, state) in found.items():
+            pid = str(peer_id)
+            if state in ("kicked", "left"):
+                if pid in DATA["chats"]:
+                    await stop_broadcast(peer_id)
+                    DATA["chats"].pop(pid, None)
+                    stop_flags.pop(peer_id, None)
+                    removed.append(peer_id)
+                continue
+            if pid not in DATA["chats"]:
+                DATA["chats"][pid] = {
+                    "title": title, "text": "", "interval": DEFAULT_INTERVAL,
+                    "running": False, "sent": 0,
+                }
+                new.append(peer_id)
+            elif title and DATA["chats"][pid].get("title") != title:
+                DATA["chats"][pid]["title"] = title
+
+        if new or removed:
+            save_data()
+
+        if new and DATA["settings"].get("auto_start"):
+            post = DATA["posts"].get(str(OWNER_ID))
+            if post:
+                for peer_id in new:
+                    await start_broadcast(peer_id, post, DEFAULT_INTERVAL, by=OWNER_ID)
+
+        if announce and (new or removed):
+            if len(new) > 5:
+                await send(OWNER_ID, f"➕ Найдено новых бесед: {len(new)}. Всего: {len(DATA['chats'])}")
+            else:
+                for peer_id in new:
+                    t = DATA["chats"][str(peer_id)].get("title") or "без названия"
+                    await send(OWNER_ID, f"➕ Новая беседа: «{t}»\nВсего бесед: {len(DATA['chats'])}")
+            for peer_id in removed:
+                await send(OWNER_ID, f"➖ Бота убрали из беседы {peer_id}, она удалена из списка.")
+        if new:
+            logger.success(f"Синхронизация: добавлено бесед {len(new)}")
+        return new, removed
+
+
+async def sync_loop():
+    await asyncio.sleep(3)
+    while True:
+        await sync_chats(announce=True)
+        await asyncio.sleep(45)
+
+
 # ---------- СОБЫТИЯ В БЕСЕДАХ (регистрируем первым!) ----------
 @bot.on.chat_message()
 async def chat_handler(message: Message):
@@ -435,6 +534,7 @@ async def cmd_stop_many(message: Message, target: str):
 
 
 async def show_chats(message: Message):
+    await sync_chats(announce=False)
     if not DATA["chats"]:
         await message.answer("Нет доступных бесед.", keyboard=main_kb(message.from_id))
         return
@@ -464,6 +564,14 @@ async def cmd_chats(message: Message):
     if not await check_access(message):
         return
     await show_chats(message)
+
+
+@bot.on.private_message(text="/sync")
+async def cmd_sync(message: Message):
+    if not await check_access(message):
+        return
+    new, removed = await sync_chats(announce=False)
+    await message.answer(f"🔄 Синхронизация готова. Новых: {len(new)}, убрано: {len(removed)}. Всего бесед: {len(DATA['chats'])}.")
 
 
 @bot.on.private_message(text="/interval <target> <sec:int>")
@@ -671,6 +779,7 @@ async def btn_help(message: Message):
         "/stop 5 | /stop 1-10 | /stop all\n"
         "/interval 5 60 | /interval all 60\n"
         "/delchat 5 — убрать беседу\n"
+        "/sync — подтянуть беседы из VK вручную\n"
         "/mypost — показать текущий пост\n\n"
         "Смена поста обновляет текст в уже запущенных беседах сама.\n\n"
         "Владелец:\n"
@@ -734,7 +843,9 @@ if __name__ == "__main__":
         logger.warning("⚠️ Переменная VK_OWNER_ID не задана!")
 
     logger.info(f"🚀 Бот запускается... Группа: {GROUP_ID}, Владелец: {OWNER_ID}")
+    logger.info(f"📁 Файл данных: {DATA_FILE} | бесед в нём: {len(DATA['chats'])}")
     bot.loop_wrapper.add_task(restore())
+    bot.loop_wrapper.add_task(sync_loop())
 
     try:
         bot.run_forever()
