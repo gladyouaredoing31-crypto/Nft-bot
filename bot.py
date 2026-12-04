@@ -1,4 +1,4 @@
-# by timmu — VK AutoPiar PRO (Global Chat Control) - FIXED VERSION
+# by timmu — VK AutoPiar PRO (FIXED FINAL)
 import os
 import json
 import asyncio
@@ -100,7 +100,6 @@ async def sender_loop(peer_id: int):
 
     while not ev.is_set():
         info = DATA["chats"].get(pid)
-        # Если рассылка остановлена или инфо пропало — выходим
         if not info or not info.get("running"):
             break
 
@@ -113,26 +112,22 @@ async def sender_loop(peer_id: int):
             save_data()
             logger.info(f"[{peer_id}] Сообщение отправлено.")
         else:
-            # Если ошибка отправки (бот кикнут/забанен), останавливаем цикл
             logger.warning(f"[{peer_id}] Не удалось отправить. Остановка рассылки.")
             await stop_broadcast(peer_id)
             break
 
         try:
             await asyncio.wait_for(ev.wait(), timeout=interval)
-            # Если wait завершился успешно, значит вызван set() -> стоп
             break
         except asyncio.TimeoutError:
-            # Таймаут прошел нормально, идем на следующий круг
             continue
 
 async def start_broadcast(peer_id: int, text: str, interval: int):
     pid = str(peer_id)
     
-    # Если уже запущено — перезапускаем
     if peer_id in stop_flags:
         stop_flags[peer_id].set()
-        await asyncio.sleep(0.1) # Даем старой задаче чуть времени на завершение
+        await asyncio.sleep(0.1)
     
     ev = asyncio.Event()
     stop_flags[peer_id] = ev
@@ -155,20 +150,17 @@ async def stop_broadcast(peer_id: int):
         stop_flags[peer_id].set()
     save_data()
 
-# ---------- ГЛАВНЫЙ ХЕНДЛЕР СООБЩЕНИЙ ----------
+# ---------- ГЛАВНЫЙ ХЕНДЛЕР (ЛОВИТ И СИСТЕМНЫЕ СООБЩЕНИЯ, И ПОСТЫ) ----------
 @bot.on.message()
 async def global_handler(message: Message):
     peer_id = message.peer_id
     from_id = message.from_id
 
-    # 1. ОБРАБОТКА СИСТЕМНЫХ СОБЫТИЙ В ЧАТАХ (Добавление бота)
+    # 1. ОБРАБОТКА ВХОДА БОТА В ЧАТ (ВМЕСТО УДАЛЕННОГО raw_event)
     if is_chat(peer_id) and message.action:
         if message.action.type == MessagesMessageActionType.CHAT_INVITE_USER:
             try:
-                # member_id для ботов/групп приходит отрицательным
                 invited_id = abs(message.action.member_id)
-                
-                # Получаем ID нашего бота
                 me = await bot.api.groups.get_by_id()
                 my_bot_id = me[0].id
                 
@@ -184,7 +176,6 @@ async def global_handler(message: Message):
                         save_data()
                         logger.success(f"✅ Бот добавлен в новую беседу: {peer_id}")
                         
-                        # Приветствие в чат (опционально)
                         await bot.api.messages.send(
                             peer_id=peer_id,
                             message="🤖 Бот активирован! Владелец может управлять рассылкой через ЛС.",
@@ -193,38 +184,36 @@ async def global_handler(message: Message):
             except Exception as e:
                 logger.error(f"Ошибка обработки входа в чат: {e}")
         
-        # Просто сохраняем беседу, если там кто-то пишет или произошло любое действие
+        # Сохраняем беседу при любом действии, если её нет
         if str(peer_id) not in DATA["chats"]:
             DATA["chats"][str(peer_id)] = {
                 "text": "", "interval": DEFAULT_INTERVAL, "running": False, "sent": 0
             }
             save_data()
-        return # Системные сообщения дальше не обрабатываем как команды
+        return 
 
-    # 2. ОБРАБОТКА КОМАНД В ЛС
+    # 2. ОБРАБОТКА КОМАНД И ПОСТОВ В ЛС
     if not is_chat(peer_id):
-        # Проверка доступа для всех команд кроме помощи (помощь можно всем, но лучше тоже ограничить)
         if not await check_access(message):
             return
             
         text = message.text.strip() if message.text else ""
         
-        # Если текст пустой или начинается с / (но не совпал с роутами ниже), считаем это сохранением поста
-        # Роуты типа /start all обработаются отдельными функциями, сюда попадет только несопоставленное
-        # Но так как у нас @bot.on.message() без фильтров, он ловит ВСЁ. 
-        # Чтобы не конфликтовать с конкретными роутами, лучше проверять наличие роута.
-        # В vkbottle 4.x более специфичные роуты имеют приоритет, но on.message() срабатывает всегда, если не return.
-        # Поэтому сделаем так: если это НЕ команда из списка известных, то сохраняем как пост.
-        
-        known_commands = ["/start all", "/stop all", "/chats", "/mypost", "/users", "📝 Мой пост", "📋 Все чаты", "👥 Пользователи", "ℹ️ Помощь"]
+        # Список команд, которые обрабатываются ниже (чтобы не сохранять их как пост)
+        known_commands = [
+            "/start all", "/stop all", "/chats", "/mypost", "/users", 
+            "📝 Мой пост", "📋 Все чаты", "👥 Пользователи", "ℹ️ Помощь"
+        ]
         is_known_cmd = any(text.startswith(cmd.split()[0]) for cmd in known_commands) or text in known_commands
         
-        # Проверяем динамические команды /start <id>, /stop <id>, /interval ...
-        if text.startswith("/start ") or text.startswith("/stop ") or text.startswith("/interval ") or text.startswith("/adduser ") or text.startswith("/deluser "):
+        # Динамические команды
+        if text.startswith("/start ") or text.startswith("/stop ") or \
+           text.startswith("/interval ") or text.startswith("/adduser ") or \
+           text.startswith("/deluser "):
             is_known_cmd = True
 
-        if not text or (not is_known_cmd and not text.startswith("/")):
-             # Сохраняем пост
+        # Если это не команда и не пустота — сохраняем как пост
+        if text and not is_known_cmd:
              DATA["posts"][str(from_id)] = text
              save_data()
              await message.answer(
@@ -237,17 +226,7 @@ async def global_handler(message: Message):
             )
              return
 
-# ---------- КОНКРЕТНЫЕ КОМАНДЫ (имеют приоритет благодаря порядку регистрации или фильтрам) ----------
-# В vkbottle 4.x роуты проверяются сверху вниз. on.message() без аргументов ловит всё.
-# Чтобы команды работали, их нужно регистрировать ДО общего хендлера, ИЛИ использовать фильтры.
-# Переместим их выше? Нет, в vkbottle порядок важен. 
-# Исправим логику: общий хендлер должен быть ПОСЛЕДНИМ, либо использовать middleware/filters.
-# Проще всего: убрать общий @bot.on.message() и разнести логику.
-# НО, чтобы минимально менять твой код, я оставлю как есть, но добавлю проверку в общий хендлер, 
-# чтобы он не перехватывал команды, которые должны обрабатываться ниже.
-# На самом деле, в vkbottle @bot.on.message(text="...") имеет высший приоритет перед @bot.on.message().
-# Так что код ниже будет работать корректно!
-
+# ---------- КОНКРЕТНЫЕ КОМАНДЫ ----------
 @bot.on.message(text="/start all")
 async def cmd_start_all(message: Message):
     if is_chat(message.peer_id): return
@@ -264,10 +243,10 @@ async def cmd_start_all(message: Message):
         return
 
     started = 0
-    for pid_str, info in list(DATA["chats"].items()): # list() чтобы безопасно итерировать
+    for pid_str, info in list(DATA["chats"].items()):
         pid = int(pid_str)
         await start_broadcast(pid, post, info.get("interval", DEFAULT_INTERVAL))
-        started += 1
+        started +=  1
 
     await message.answer(f"🚀 Запущено в **{started}** беседах!")
 
@@ -425,18 +404,15 @@ async def btn_help(message: Message):
         keyboard=main_kb(message.from_id)
     )
 
-# ---------- ВОССТАНОВЛЕНИЕ ПОСЛЕ ПЕРЕЗАГРУЗКИ ----------
+# ---------- ВОССТАНОВЛЕНИЕ ----------
 async def restore():
     logger.info("🔄 Восстановление активных рассылок...")
     restored = 0
     for pid_str, info in DATA["chats"].items():
         if info.get("running"):
             pid = int(pid_str)
-            # Создаем новый Event, т.к. старый потерялся при рестарте
             ev = asyncio.Event()
             stop_flags[pid] = ev
-            
-            # Перезапускаем задачу
             asyncio.create_task(sender_loop(pid))
             restored += 1
             logger.info(f"   ↪ Беседа {pid_str} восстановлена")
@@ -452,7 +428,6 @@ if __name__ == "__main__":
     
     logger.info(f"🚀 Бот запускается... Группа: {GROUP_ID}, Владелец: {OWNER_ID}")
     
-    # Добавляем задачу восстановления в цикл событий бота
     bot.loop_wrapper.add_task(restore())
     
     try:
